@@ -1,0 +1,6 @@
+@MonRAG.Ingestion_HostAddress = http://localhost:5109
+
+GET {{MonRAG.Ingestion_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

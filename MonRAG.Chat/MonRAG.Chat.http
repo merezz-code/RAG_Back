@@ -1,0 +1,6 @@
+@MonRAG.Chat_HostAddress = http://localhost:5249
+
+GET {{MonRAG.Chat_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

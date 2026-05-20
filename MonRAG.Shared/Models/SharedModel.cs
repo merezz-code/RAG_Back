@@ -10,7 +10,41 @@ public record DocumentChunk(
     float Score,
     string Source,
     Dictionary<string, object>? Metadata = null
-);
+)
+{
+    public string FileName =>
+        Metadata != null && Metadata.TryGetValue("file_name", out var fn)
+            ? ExtractString(fn) ?? Source
+            : Source;
+
+    public int PageNumber =>
+        Metadata != null && Metadata.TryGetValue("page_number", out var pn)
+            ? ExtractInt(pn)
+            : 0;
+
+    // ✅ Gère JsonElement ET les types primitifs
+    private static string? ExtractString(object? val) => val switch
+    {
+        null => null,
+        string s => s,
+        System.Text.Json.JsonElement j => j.ValueKind == System.Text.Json.JsonValueKind.String
+                                         ? j.GetString()
+                                         : j.ToString(),
+        _ => val.ToString()
+    };
+
+    private static int ExtractInt(object? val) => val switch
+    {
+        null => 0,
+        int i => i,
+        long l => (int)l,
+        double d => (int)d,
+        System.Text.Json.JsonElement j => j.ValueKind == System.Text.Json.JsonValueKind.Number
+                                         ? j.GetInt32()
+                                         : 0,
+        _ => int.TryParse(val.ToString(), out var r) ? r : 0
+    };
+}
 
 public record RetrieverResponse(
     List<DocumentChunk> Documents,
@@ -31,12 +65,4 @@ public record SplitResponse(
     int TotalChunks
 );
 
-public record ChatMessage(string Role, string Content);
 
-public record ChatRequest(
-    List<ChatMessage> Messages,
-    string Collection = "monrag_documents",
-    bool Stream = true,
-    string ConversationId = "",
-    string UserMessage = ""
-);

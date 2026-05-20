@@ -1,15 +1,15 @@
 ﻿namespace MonRAG.Shared.Models;
 
-public class ChatHistoryDto
-{
-    public string Role { get; set; } = string.Empty; // "user" ou "assistant"
-    public string Message { get; set; } = string.Empty;
-    public DateTime Timestamp { get; set; } = DateTime.UtcNow;
-}
 
-public class ChatSessionResponse
+
+// POST /api/v1/chatqna  — PostPromptRequest Intel
+public record PostPromptMessage(string Role, string Content);
+
+public record PostPromptParameters(
+    int? MaxTokens, double? Temperature, bool? Stream);
+
+public record PostPromptRequest
 {
-    public string ConversationId { get; set; } = string.Empty;
-    public string AssistantAnswer { get; set; } = string.Empty;
-    public List<ChatHistoryDto> History { get; set; } = new();
+    public List<PostPromptMessage> Messages { get; init; } = new();
+    public PostPromptParameters? Parameters { get; init; }
 }

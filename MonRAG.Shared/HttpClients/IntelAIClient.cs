@@ -1,93 +1,175 @@
-using MonRAG.Shared.Interfaces;
+using Microsoft.Extensions.Logging;
 using MonRAG.Shared.Models;
-using MonRAG.Shared.Models.Intel;
 using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace MonRAG.Shared.HttpClients;
 
-public class IntelAIClient : IIntelAIClient
+public sealed class IntelAIClient
 {
-    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly HttpClient _embed;
+    private readonly HttpClient _retrieve;
+    private readonly HttpClient _rerank;
+    private readonly ILogger<IntelAIClient> _logger;
 
-    // ─── Fix : Constructeur avec IHttpClientFactory ──
-    public IntelAIClient(IHttpClientFactory httpClientFactory)
+    // ✅ SnakeCaseLower pour sérialiser vers Python (query, top_k, etc.)
+    private static readonly JsonSerializerOptions JsonOpts = new()
     {
-        _httpClientFactory = httpClientFactory;
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    public IntelAIClient(IHttpClientFactory factory, ILogger<IntelAIClient> logger)
+    {
+        _embed = factory.CreateClient("Embedding");
+        _retrieve = factory.CreateClient("Retriever");
+        _rerank = factory.CreateClient("Reranker");
+        _logger = logger;
     }
 
-    public async Task<List<float>> EmbedAsync(string text)
+    private async Task EnsureSuccessAsync(
+        HttpResponseMessage res, string step, CancellationToken ct)
     {
-        var client = _httpClientFactory.CreateClient("embeddings");
-        var response = await client.PostAsJsonAsync("/v1/embeddings", new { input = text });
-        response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync<EmbeddingResponse>();
-        return result!.Embeddings[0];
+        if (res.IsSuccessStatusCode) return;
+        var body = await res.Content.ReadAsStringAsync(ct);
+        _logger.LogError("[{Step}] HTTP {Code} — {Body}", step, (int)res.StatusCode, body);
+        res.EnsureSuccessStatusCode();
     }
 
+    // ── EMBEDDING ────────────────────────────────────────────────────────────
+    public async Task<List<float>> EmbedAsync(string text, CancellationToken ct = default)
+    {
+        var res = await _embed.PostAsJsonAsync(
+            "/v1/embeddings", new PyEmbedRequest(text), JsonOpts, ct);
+        await EnsureSuccessAsync(res, "Embed", ct);
+
+        var body = await res.Content.ReadFromJsonAsync<PyEmbedResponse>(JsonOpts, ct)
+                   ?? throw new InvalidOperationException("Embedding response null.");
+
+        if (body.Embeddings is null || body.Embeddings.Count == 0)
+            throw new InvalidOperationException("Aucun vecteur retourné.");
+
+        _logger.LogDebug("Embed OK — dim={Dim}", body.Embeddings[0].Count);
+        return body.Embeddings[0];
+    }
+
+    // ── RETRIEVAL ────────────────────────────────────────────────────────────
     public async Task<List<DocumentChunk>> RetrieveAsync(
-        string query, List<float> embedding, int topK = 10)
+        string query,
+        List<float> embedding,
+        string collection = "eurotax_docs",
+        int topK = 10,
+        CancellationToken ct = default)
     {
-        var client = _httpClientFactory.CreateClient("retriever");
-        var response = await client.PostAsJsonAsync("/v1/retrieve", new
-        {
-            query,
-            embedding,
-            top_k = topK,
-            collection = "monrag_documents"
-        });
-        response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync<RetrieverResponse>();
-        return result!.Documents;
+        var req = new PyRetrieveRequest(query, embedding, topK, collection);
+
+        var res = await _retrieve.PostAsJsonAsync("/v1/retrieve", req, JsonOpts, ct);
+        await EnsureSuccessAsync(res, "Retrieve", ct);
+
+        var body = await res.Content.ReadFromJsonAsync<PyRetrieveResponse>(JsonOpts, ct)
+                   ?? throw new InvalidOperationException("Retrieve response null.");
+
+        // ✅ Log pour confirmer que file_name et page_number arrivent bien
+        foreach (var d in body.Documents ?? [])
+            _logger.LogInformation(
+                "Chunk — source={S} fileName={F} page={P} score={Sc}",
+                d.Source, d.FileName, d.PageNumber, d.Score);
+
+        return body.Documents ?? [];
     }
 
+    // ── RERANKING ────────────────────────────────────────────────────────────
     public async Task<List<DocumentChunk>> RerankAsync(
-        string query, List<DocumentChunk> documents, int topN = 3)
+        string query,
+        List<DocumentChunk> documents,
+        int topN = 3,
+        CancellationToken ct = default)
     {
-        var client = _httpClientFactory.CreateClient("reranker");
-        var response = await client.PostAsJsonAsync("/v1/rerank", new
-        {
+        // ✅ On envoie au reranker un DTO plat qui préserve file_name/page_number
+        //    Le reranker Python fait {**doc, "rerank_score": ...} donc ces champs
+        //    seront dans la réponse et désérialisés dans Metadata
+        var req = new PyRerankRequest(
             query,
-            documents,
-            top_n = topN
-        });
-        response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync<RerankerResponse>();
-        return result!.RerankedDocuments;
-    }
+            documents.Select(d => new PyRerankDoc(
+                text: d.Text,
+                score: d.Score,
+                source: d.FileName,   // ← file_name résolu
+                pageNumber: d.PageNumber,
+                metadata: d.Metadata
+            )).ToList(),
+            topN);
 
-    public async Task<string> ExtractTextAsync(Stream fileStream, string fileName)
-    {
-        var client = _httpClientFactory.CreateClient("extractor");
-        using var content = new MultipartFormDataContent();
-        content.Add(new StreamContent(fileStream), "file", fileName);
-        var response = await client.PostAsync("/v1/extract", content);
-        response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync<ExtractResponse>();
-        return result!.Text;
-    }
+        var res = await _rerank.PostAsJsonAsync("/v1/rerank", req, JsonOpts, ct);
+        await EnsureSuccessAsync(res, "Rerank", ct);
 
-    public async Task<List<string>> SplitTextAsync(
-        string text, int chunkSize = 512, int overlap = 50)
-    {
-        var client = _httpClientFactory.CreateClient("splitter");
-        var response = await client.PostAsJsonAsync("/v1/split", new
-        {
-            text,
-            chunk_size = chunkSize,
-            chunk_overlap = overlap
-        });
-        response.EnsureSuccessStatusCode();
-        var result = await response.Content.ReadFromJsonAsync<SplitResponse>();
-        return result!.Chunks;
-    }
+        var raw = await res.Content.ReadAsStringAsync(ct);
+        _logger.LogDebug("Rerank raw response: {Raw}", raw[..Math.Min(500, raw.Length)]);
 
-    public Task<float[]> GetEmbeddingsAsync(string text)
-    {
-        throw new NotImplementedException();
-    }
+        var body = JsonSerializer.Deserialize<PyRerankResponse>(raw, JsonOpts)
+                   ?? throw new InvalidOperationException("Rerank response null.");
 
-    public Task<string> GetCompletionAsync(IntelLLMRequest request)
-    {
-        throw new NotImplementedException();
+        // ✅ Reconstruire DocumentChunk depuis PyRerankDoc (qui a source = file_name)
+        var result = (body.RerankedDocuments ?? []).Select(d => new DocumentChunk(
+            Text: d.Text,
+            Score: d.RerankScore > 0 ? d.RerankScore : d.Score,
+            Source: d.Source,
+            Metadata: d.Metadata != null
+                ? new Dictionary<string, object>(d.Metadata)
+                {
+                    ["file_name"] = d.Source,
+                    ["page_number"] = (object)d.PageNumber
+                }
+                : new Dictionary<string, object>
+                {
+                    ["file_name"] = d.Source,
+                    ["page_number"] = (object)d.PageNumber
+                }
+        )).ToList();
+
+        foreach (var d in result)
+            _logger.LogInformation(
+                "Reranked — fileName={F} page={P} score={S}",
+                d.FileName, d.PageNumber, d.Score);
+
+        return result;
     }
 }
+
+// ── DTOs Python ──────────────────────────────────────────────────────────────
+
+file record PyEmbedRequest(string Input);
+file record PyEmbedResponse(List<List<float>>? Embeddings, string? Model);
+
+file record PyRetrieveRequest(
+    string Query,
+    List<float> Embedding,
+    int TopK,
+    string Collection);
+
+file record PyRetrieveResponse(List<DocumentChunk>? Documents, int Total);
+
+// ✅ DTO plat pour envoyer au reranker — préserve file_name et page_number
+file record PyRerankDoc(
+    string text,
+    float score,
+    string source,
+    int pageNumber,
+    Dictionary<string, object>? metadata = null);
+
+file record PyRerankRequest(
+    string Query,
+    List<PyRerankDoc> Documents,
+    int TopN);
+
+// ✅ Réponse reranker — rerank_score ajouté par Python
+file record PyRerankDoc_Response(
+    string Text,
+    float Score,
+    string Source,
+    int PageNumber,
+    float RerankScore,
+    Dictionary<string, object>? Metadata = null);
+
+file record PyRerankResponse(List<PyRerankDoc_Response>? RerankedDocuments);

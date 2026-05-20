@@ -1,33 +1,60 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using MonRAG.Orchestrator.Services;
 using MonRAG.Shared.Models;
+using System.Text.Json;
 
 namespace MonRAG.Orchestrator.Controllers;
 
 [ApiController]
-[Route("api/[controller]")]
+[Route("pipeline")]
 public class PipelineController : ControllerBase
 {
     private readonly PipelineService _pipeline;
+    private readonly ILogger<PipelineController> _logger;
 
-    public PipelineController(PipelineService pipeline)
+    // ✅ Pas de CamelCase — les [JsonPropertyName] sur RerankedDoc font le travail
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    public PipelineController(PipelineService pipeline, ILogger<PipelineController> logger)
     {
         _pipeline = pipeline;
+        _logger = logger;
     }
 
     [HttpPost("chat")]
-    public async Task Chat([FromBody] ChatRequest request)
+    public async Task Chat([FromBody] PipelineRequest request)
     {
-        Response.Headers.Append("Content-Type", "text/event-stream");
-        Response.Headers.Append("Cache-Control", "no-cache");
-        Response.Headers.Append("Connection", "keep-alive");
+        var ct = HttpContext.RequestAborted;
 
-        var question = request.Messages.Last().Content;
+        Response.ContentType = "text/event-stream; charset=utf-8";
+        Response.Headers["Cache-Control"] = "no-cache";
+        Response.Headers["X-Accel-Buffering"] = "no";
 
-        await foreach (var token in _pipeline.ExecuteRAGPipelineAsync(question))
+        if (string.IsNullOrWhiteSpace(request.Question))
         {
-            await Response.WriteAsync($"data: {token}\n\n");
-            await Response.Body.FlushAsync();
+            await WriteEventAsync(new { error = "Question vide." });
+            return;
+        }
+
+        var (sources, context, error) = await _pipeline.PrepareAsync(
+            request.Question, request.Collection, ct);
+
+        if (error is not null)
+        {
+            await WriteEventAsync(new { error });
+            return;
+        }
+
+        // ✅ Sources sérialisées sans CamelCase → file_name, page_number respectés
+        await WriteEventAsync(new { sources });
+
+        await foreach (var token in _pipeline.StreamLLMAsync(
+            request.Question, context, request.History, ct))
+        {
+            await WriteEventAsync(new { token });
         }
 
         await Response.WriteAsync("data: [DONE]\n\n");
@@ -36,4 +63,11 @@ public class PipelineController : ControllerBase
 
     [HttpGet("health")]
     public IActionResult Health() => Ok(new { status = "ok", service = "orchestrator" });
+
+    private async Task WriteEventAsync(object payload)
+    {
+        await Response.WriteAsync(
+            $"data: {JsonSerializer.Serialize(payload, JsonOpts)}\n\n");
+        await Response.Body.FlushAsync();
+    }
 }

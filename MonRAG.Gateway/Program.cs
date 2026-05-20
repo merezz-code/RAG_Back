@@ -1,73 +1,67 @@
-using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.IdentityModel.Tokens;
+using MonRAG.Gateway.Middleware;
+using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen(c =>
-{
-    c.SwaggerDoc("v1", new() { Title = "MonRAG Gateway", Version = "v1" });
-});
-
 builder.Services.AddControllers();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen();
 
-// ─── Fix : Ajouter IHttpClientFactory ───────────
-builder.Services.AddHttpClient();
+// Auth JWT pour lire le username du token
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(
+                Encoding.UTF8.GetBytes(builder.Configuration["Jwt:Secret"]!)),
+            ValidateIssuer = false,
+            ValidateAudience = false,
+            NameClaimType = "username",
+        };
+    });
 
-// HTTP Clients vers les microservices
-builder.Services.AddHttpClient("orchestrator", client =>
-{
-    client.BaseAddress = new Uri("http://localhost:5003");
-});
 
-builder.Services.AddHttpClient("ingestion", client =>
-{
-    client.BaseAddress = new Uri("http://localhost:5001");
-});
-builder.Services.AddAuthorization(options =>
-{
-    options.FallbackPolicy = new AuthorizationPolicyBuilder()
-        .RequireAssertion(_ => true)
-        .Build();
-});
-
-// CORS pour React
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowReact", policy =>
-    {
-        policy.WithOrigins(
-                "http://localhost:3000",
-                "http://localhost:5173",
-                "http://localhost:4173"
-              )
-              .AllowAnyHeader()
-              .AllowAnyMethod()
-              .AllowCredentials();
-    });
+        policy.WithOrigins("http://localhost:3000", "http://localhost:5173")
+              .AllowAnyHeader().AllowAnyMethod().AllowCredentials());
 });
 
-// YARP
+builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = 100 * 1024 * 1024);
+builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 100 * 1024 * 1024);
+
+// YARP — un seul appel
 builder.Services.AddReverseProxy()
-    .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
+    .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"))
+    .ConfigureHttpClient((_, handler) =>
+    {
+        // SocketsHttpHandler — uniquement les propriétés qui existent
+        handler.PooledConnectionLifetime = TimeSpan.FromMinutes(10);
+        handler.PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10);
+        handler.ResponseDrainTimeout = TimeSpan.FromMinutes(10);
+    });
 
 builder.WebHost.UseUrls("http://localhost:5000");
 
 var app = builder.Build();
 
-
 app.UseSwagger();
-app.UseSwaggerUI(c =>
-{
-    c.SwaggerEndpoint("/swagger/v1/swagger.json", "MonRAG Gateway V1");
-    c.RoutePrefix = "swagger";
-});
+app.UseSwaggerUI(c => { c.RoutePrefix = "swagger"; });
 
 app.UseCors("AllowReact");
-app.UseRouting();
-app.MapControllers();     
-app.MapReverseProxy();     
+app.UseAuthentication();
+app.UseAuthorization();
 
-Console.WriteLine("✅ Gateway : http://localhost:5000");
-Console.WriteLine("✅ Swagger : http://localhost:5000/swagger");
+// ✅ Middleware qui injecte X-User-Id avant YARP
+app.UseMiddleware<UserIdForwardMiddleware>();
+
+app.MapControllers();   // StatusController, MockAuthController
+app.MapReverseProxy();  // tout le reste → services en aval
 
 app.Run();

@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="MonRAG.Admin/MonRAG.Admin.csproj" />
+  <Project Path="MonRAG.Auth/MonRAG.Auth.csproj" Id="b2bf71a9-a40d-44b7-adc1-48eaaae31b2e" />
   <Project Path="MonRAG.Chat/MonRAG.Chat.csproj" />
   <Project Path="MonRAG.Gateway/MonRAG.Gateway.csproj" />
   <Project Path="MonRAG.Ingestion/MonRAG.Ingestion.csproj" />

@@ -17,4 +17,5 @@ namespace MonRAG.Shared.Models
         public bool IsOnline { get; set; }
         public double LatencyMs { get; set; }
     }
+   
 }

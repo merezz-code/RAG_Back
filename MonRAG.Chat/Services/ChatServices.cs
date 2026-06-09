@@ -19,6 +19,10 @@ public sealed class ChatService(
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         WriteIndented = false
     };
+    // Dans ChatService.cs, remplace Encoding.UTF8 par UTF8NoBOM
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(false); // ← false = pas de BOM
+
+    
 
     public async Task<List<RerankedDoc>?> StreamChatAsync(
         PostPromptRequest request,
@@ -38,6 +42,7 @@ public sealed class ChatService(
             {
                 question = request.Messages?.LastOrDefault()?.Content ?? "",
                 collection = "eurotax_docs",
+                conversationId = sessionId,
                 history = await GetHistoryAsync(sessionId, ct)
             }, JsonOpts);
 
@@ -52,13 +57,17 @@ public sealed class ChatService(
                     text = "Une erreur est survenue lors de la génération de la réponse.",
                     json = new { reranked_docs = Array.Empty<object>() }
                 }, JsonOpts);
+                
                 var errorBytes = Encoding.UTF8.GetBytes(errorPayload);
                 await httpResponse.Body.WriteAsync(errorBytes, ct);
                 return null;
             }
 
             await using var stream = await upstream.Content.ReadAsStreamAsync(ct);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
+            using var reader = new StreamReader(
+                stream,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: false)
+            );
 
             while (!reader.EndOfStream && !ct.IsCancellationRequested)
             {
@@ -121,9 +130,11 @@ public sealed class ChatService(
     .ToArray()
             }).ToList();
 
+            var cleanAnswer = answerBuffer.ToString().Normalize(NormalizationForm.FormC);
+
             var result = new Dictionary<string, object?>
             {
-                ["text"] = answerBuffer.ToString(),
+                ["text"] = cleanAnswer,
                 ["json"] = new Dictionary<string, object?>
                 {
                     ["reranked_docs"] = rerankedDocs
@@ -133,7 +144,7 @@ public sealed class ChatService(
             var json = JsonSerializer.Serialize(result);
             logger.LogInformation("JSON écrit → {Json}", json[..Math.Min(300, json.Length)]);
 
-            var bytes = Encoding.UTF8.GetBytes(json);
+            var bytes = Utf8NoBom.GetBytes(json);
             await httpResponse.Body.WriteAsync(bytes, ct);
             await httpResponse.Body.FlushAsync(ct);
         }

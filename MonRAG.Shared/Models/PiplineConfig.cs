@@ -67,6 +67,7 @@ public class PipelineSettings
 
     // Contient {user_prompt} — requis par le frontend Intel
     public string UserPromptTemplate { get; set; } = "{user_prompt}";
+    public double LowConfidenceThreshold { get; init; } = 0.30;
 }
 
 public class AzureOpenAIConfig
@@ -83,6 +84,7 @@ public class PipelineRequest
     public string Question { get; set; } = "";
     public string Collection { get; set; } = "eurotax_docs";
 
+    public string? ConversationId { get; set; }
     // ← historique des tours précédents
     public List<ConversationTurn> History { get; set; } = new();
 }

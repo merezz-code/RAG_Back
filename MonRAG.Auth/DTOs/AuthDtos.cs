@@ -23,3 +23,6 @@ public record AuthResponse(
     string Email,
     bool IsAdmin       // ← AJOUT
 );
+
+
+public record ResendVerificationRequest(string Email);   // ← nouveau

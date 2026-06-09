@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
 using MonRAG.Chat.Services;
+using MonRAG.Shared.Helpers;
 using MonRAG.Shared.Models;
 
 namespace MonRAG.Chat.Controllers;
@@ -12,19 +13,8 @@ public sealed class ChatQnAController(
     IMemoryCache cache,
     ILogger<ChatQnAController> logger) : ControllerBase
 {
-    private string UserId
-    {
-        get
-        {
-            if (HttpContext.Request.Headers.TryGetValue("X-User-Id", out var v)
-                && !string.IsNullOrEmpty(v))
-                return v.ToString();
-
-            var claim = HttpContext.User.FindFirst("username")
-                     ?? HttpContext.User.FindFirst("sub");
-            return claim?.Value ?? "anonymous";
-        }
-    }
+    // Shared resolver: reads X-User-Id header first, then JWT, then IP cache
+    private string UserId => UserIdResolver.Resolve(HttpContext, cache);
 
     public record IntelPostPromptRequest(string Text, string? History_Id);
 
@@ -40,10 +30,8 @@ public sealed class ChatQnAController(
         logger.LogInformation("ChatQnA → User={UserId} Session={SessionId}",
             UserId, sessionId ?? "new");
 
-        // ✅ application/json — correspond au chemin handleChatJsonResponse du frontend
         Response.ContentType = "application/json; charset=utf-8";
         Response.Headers.CacheControl = "no-cache";
-        logger.LogInformation("ContentType positionné: {CT}", Response.ContentType); // ← ajoute
 
         var internalRequest = new PostPromptRequest
         {
@@ -55,13 +43,11 @@ public sealed class ChatQnAController(
             internalRequest, UserId, sessionId,
             HttpContext.Response, cancellationToken);
 
-        // Mise en cache des sources pour le save history
         var cacheKey = $"sources:{sessionId ?? UserId}";
         if (sources?.Any() == true)
         {
             cache.Set(cacheKey, sources, TimeSpan.FromMinutes(5));
-            logger.LogInformation("Sources cachées → clé={Key} ({Count} docs)",
-                cacheKey, sources.Count);
+            logger.LogInformation("Sources cachées → clé={Key} ({Count} docs)", cacheKey, sources.Count);
         }
     }
 }

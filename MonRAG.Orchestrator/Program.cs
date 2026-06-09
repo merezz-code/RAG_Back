@@ -1,3 +1,5 @@
+// MonRAG.Orchestrator/Program.cs — version complète corrigée
+
 using Microsoft.OpenApi;
 using MonRAG.Orchestrator.Services;
 using MonRAG.Shared.HttpClients;
@@ -16,13 +18,10 @@ builder.Services.Configure<QdrantConfig>(
 builder.Services.Configure<AzureOpenAIConfig>(
     builder.Configuration.GetSection("AzureOpenAI"));
 
-// ── Memory cache (PipelineConfigClient) ──────────────────────────────────────
+// ── Memory cache ──────────────────────────────────────────────────────────────
 builder.Services.AddMemoryCache();
 
-// ── HTTP client → MonRAG.Admin ────────────────────────────────────────────────
-// ⚠️  AdminUrl est sous la section "IntelServices" dans appsettings.json
-// ⚠️  AddHttpClient<T> enregistre DÉJÀ PipelineConfigClient — ne PAS rappeler
-//     AddScoped<PipelineConfigClient>() plus bas, sinon le BaseAddress est perdu.
+// ── Typed HttpClient → MonRAG.Admin ───────────────────────────────────────────
 builder.Services.AddHttpClient<PipelineConfigClient>(client =>
 {
     client.BaseAddress = new Uri(
@@ -42,12 +41,22 @@ builder.Services.AddHttpClient("Retriever", c =>
 builder.Services.AddHttpClient("Reranker", c =>
     c.BaseAddress = new Uri(intel["RerankerUrl"] ?? "http://localhost:6004"));
 
-// ── IntelAIClient (named-client pattern, pas typed-client) ───────────────────
+
+builder.Services.AddHttpClient<HttpLowConfidenceNotifier>(client =>
+{
+    client.BaseAddress = new Uri(
+        builder.Configuration["IntelServices:NotificationUrl"] ?? "http://localhost:5006");
+    client.Timeout = TimeSpan.FromSeconds(8);
+});
+
+
+builder.Services.AddScoped<ILowConfidenceNotifier>(sp =>
+    sp.GetRequiredService<HttpLowConfidenceNotifier>());
+
+// ── IntelAIClient ─────────────────────────────────────────────────────────────
 builder.Services.AddScoped<IntelAIClient>();
 
 // ── Services métier ───────────────────────────────────────────────────────────
-// ⚠️  PipelineConfigClient est déjà enregistré par AddHttpClient<> ci-dessus.
-//     NE PAS ajouter AddScoped<PipelineConfigClient>() ici.
 builder.Services.AddScoped<PipelineService>();
 builder.Services.AddControllers();
 

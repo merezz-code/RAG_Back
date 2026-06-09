@@ -3,6 +3,7 @@ using Microsoft.Extensions.Caching.Memory;
 using MonRAG.Chat.Models;
 using MonRAG.Chat.Services;
 using MonRAG.Shared.Extensions;
+using MonRAG.Shared.Helpers;
 using MonRAG.Shared.Models;
 using System.Text.Json.Serialization;
 
@@ -16,15 +17,13 @@ public class ChatHistoryController : ControllerBase
     private readonly ILogger<ChatHistoryController> _logger;
     private readonly IMemoryCache _cache;
 
-    private string UserId =>
-        HttpContext.Request.Headers.TryGetValue("X-User-Id", out var v) && !string.IsNullOrEmpty(v)
-            ? v.ToString()
-            : HttpContext.User.FindFirst("username")?.Value
-              ?? HttpContext.User.FindFirst("sub")?.Value
-              ?? "anonymous";
+    // Uses the shared resolver — works on the very first GET before any message is sent
+    private string UserId => UserIdResolver.Resolve(HttpContext, _cache);
 
-    public ChatHistoryController(IChatHistoryService historyService,
-                                       ILogger<ChatHistoryController> logger, IMemoryCache cache)
+    public ChatHistoryController(
+        IChatHistoryService historyService,
+        ILogger<ChatHistoryController> logger,
+        IMemoryCache cache)
     {
         _historyService = historyService;
         _logger = logger;
@@ -36,6 +35,13 @@ public class ChatHistoryController : ControllerBase
     [HttpGet("get")]
     public async Task<IActionResult> GetAll([FromQuery] string? history_id)
     {
+        // Diagnostic: log every header so you can see what the Gateway is actually sending
+        _logger.LogInformation("GET chat_history — resolved UserId='{UserId}'", UserId);
+        _logger.LogInformation("GET chat_history — X-User-Id header='{Header}'",
+            HttpContext.Request.Headers["X-User-Id"].ToString());
+        _logger.LogInformation("GET chat_history — all headers: {Headers}",
+            string.Join(", ", HttpContext.Request.Headers.Select(h => $"{h.Key}={h.Value}")));
+
         try
         {
             if (!string.IsNullOrWhiteSpace(history_id))
@@ -50,22 +56,17 @@ public class ChatHistoryController : ControllerBase
                 {
                     var assistantMsg = messages[i + 1];
 
-                    // ✅ reranked_docs comme liste de dictionnaires → toujours mutables côté JS
-                    // ✅ Format attendu par le frontend (FileSourceDialog) :
-                    //    { object_name: string, citations: [{ content, page_number, score }] }
                     var rerankedDocs = (assistantMsg.Sources ?? new())
-                    .GroupBy(s => s.FileName)
-                    .Select(g => new Dictionary<string, object?>
-                    {
-                        ["type"] = "file",
-                        ["object_name"] = g.Key,
-
-                        // ✅ IMPORTANT: string[] (ce que ton front attend)
-                        ["citations"] = g.Select(s =>
-                            $"{s.Content} (page {s.PageNumber})"
-                        ).ToArray()
-                    })
-                    .ToList();
+                        .GroupBy(s => s.FileName)
+                        .Select(g => new Dictionary<string, object?>
+                        {
+                            ["type"] = "file",
+                            ["object_name"] = g.Key,
+                            ["citations"] = g.Select(s =>
+                                $"{s.Content} (page {s.PageNumber})"
+                            ).ToArray()
+                        })
+                        .ToList();
 
                     turns.Add(new
                     {
@@ -83,7 +84,7 @@ public class ChatHistoryController : ControllerBase
                 });
             }
 
-            // GET ALL
+            // GET ALL — this is the call that fails on first login
             var response = await _historyService.GetAllChatsAsync(UserId);
             var result = (response?.Chats ?? new())
                 .Select(c => new
@@ -98,8 +99,8 @@ public class ChatHistoryController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "ChatHistoryLegacy GetAll error — history_id={Id}", history_id);
-            return Ok(Array.Empty<object>());   // ← ne pas retourner 500, évite la boucle infinie
+            _logger.LogError(ex, "ChatHistory GetAll error — history_id={Id}", history_id);
+            return Ok(Array.Empty<object>());
         }
     }
 
@@ -107,7 +108,10 @@ public class ChatHistoryController : ControllerBase
     [HttpPost("save")]
     public async Task<IActionResult> Save([FromBody] IntelSaveChatRequest request)
     {
-        // ✅ Chercher d'abord par sessionId, sinon par userId
+        _logger.LogInformation("SAVE — X-User-Id header='{Header}'",
+            HttpContext.Request.Headers["X-User-Id"].ToString());
+        _logger.LogInformation("SAVE — resolved UserId='{UserId}'", UserId);
+
         List<RerankedDoc>? cachedSources = null;
 
         if (!string.IsNullOrEmpty(request.Id)
@@ -118,7 +122,6 @@ public class ChatHistoryController : ControllerBase
         else if (_cache.TryGetValue($"sources:{UserId}", out cachedSources))
         {
             _logger.LogInformation("Sources trouvées par userId={UserId}", UserId);
-            // Nettoyer la clé temporaire
             _cache.Remove($"sources:{UserId}");
         }
         else
@@ -137,7 +140,6 @@ public class ChatHistoryController : ControllerBase
             {
                 Role = "assistant",
                 Content = turns[i].Answer,
-                // ✅ Sources uniquement sur le DERNIER tour assistant
                 Sources = (i == turns.Count - 1) ? cachedSources : null
             });
         }
@@ -148,22 +150,10 @@ public class ChatHistoryController : ControllerBase
             Id = request.Id,
             ExistingSessionId = request.Id,
             Title = isNew
-                                ? (turns.FirstOrDefault()?.Question.Truncate(50) ?? "New Chat")
-                                : "",
+                ? (turns.FirstOrDefault()?.Question.Truncate(50) ?? "New Chat")
+                : "",
             Messages = messages
         };
-        _logger.LogInformation(
-    "SAVE session={Id} messages={Count}",
-    request.Id,
-    messages.Count);
-
-        foreach (var m in messages)
-        {
-            _logger.LogInformation(
-                "MSG role={Role} content={Content}",
-                m.Role,
-                m.Content);
-        }
 
         var session = await _historyService.SaveChatAsync(internalRequest, UserId);
         return Ok(new { id = session.Id.ToString(), history_name = session.Title });

@@ -4,6 +4,8 @@
   <Project Path="MonRAG.Chat/MonRAG.Chat.csproj" />
   <Project Path="MonRAG.Gateway/MonRAG.Gateway.csproj" />
   <Project Path="MonRAG.Ingestion/MonRAG.Ingestion.csproj" />
+  <Project Path="MonRAG.Notifications/MonRAG.Notifications.csproj" Id="a89018ed-3bec-4c36-aba3-7ad8994702a8" />
   <Project Path="MonRAG.Orchestrator/MonRAG.Orchestrator.csproj" />
+  <Project Path="MonRAG.Reporting/MonRAG.Reporting.csproj" Id="180605bc-d5fa-4cdb-b31f-2331a472fd6d" />
   <Project Path="MonRAG.Shared/MonRAG.Shared.csproj" />
 </Solution>

@@ -1,4 +1,5 @@
 ﻿using Microsoft.Extensions.Options;
+using MonRAG.Ingestion.Models;
 using MonRAG.Shared.Models;
 using System.Net.Http.Json;
 
@@ -9,6 +10,9 @@ public interface IQdrantService
     Task<bool> CreateCollectionIfNotExistsAsync(CancellationToken ct = default);
     Task UpsertPointsAsync(IEnumerable<QdrantPoint> points, CancellationToken ct = default);
     Task<bool> DeletePointsByDocumentIdAsync(Guid documentId, CancellationToken ct = default);
+
+    // ← NOUVEAU : suppression par source_url (pour delta URL ingestion)
+    Task<bool> DeletePointsBySourceUrlAsync(string sourceUrl, CancellationToken ct = default);
 }
 
 public class QdrantService : IQdrantService
@@ -21,7 +25,7 @@ public class QdrantService : IQdrantService
     {
         var cfg = config.Value;
         _collectionName = cfg.CollectionName;
-        _vectorSize = cfg.VectorSize;   // ← lu depuis appsettings (768)
+        _vectorSize = cfg.VectorSize;
 
         _http = factory.CreateClient("Qdrant");
         _http.BaseAddress = new Uri(cfg.Url.TrimEnd('/') + "/");
@@ -39,10 +43,7 @@ public class QdrantService : IQdrantService
 
             if (!check.IsSuccessStatusCode)
             {
-                var body = new
-                {
-                    vectors = new { size = _vectorSize, distance = "Cosine" }
-                };
+                var body = new { vectors = new { size = _vectorSize, distance = "Cosine" } };
                 var createResp = await _http.PutAsJsonAsync(
                     $"collections/{_collectionName}", body, ct);
                 createResp.EnsureSuccessStatusCode();
@@ -53,9 +54,10 @@ public class QdrantService : IQdrantService
                 Console.WriteLine($"✅ Collection '{_collectionName}' existe déjà.");
             }
 
-            // ✅ Créer l'index payload sur document_id (idempotent)
+            // Indexes payload (idempotents)
             await CreatePayloadIndexAsync("document_id", "keyword", ct);
             await CreatePayloadIndexAsync("file_name", "keyword", ct);
+            await CreatePayloadIndexAsync("source_url", "keyword", ct);   // ← NOUVEAU
 
             return true;
         }
@@ -69,12 +71,7 @@ public class QdrantService : IQdrantService
     private async Task CreatePayloadIndexAsync(
         string fieldName, string fieldType, CancellationToken ct)
     {
-        var body = new
-        {
-            field_name = fieldName,
-            field_schema = fieldType   // "keyword" pour les strings, "integer" pour les ints
-        };
-
+        var body = new { field_name = fieldName, field_schema = fieldType };
         var resp = await _http.PutAsJsonAsync(
             $"collections/{_collectionName}/index", body, ct);
 
@@ -84,7 +81,6 @@ public class QdrantService : IQdrantService
         {
             var err = await resp.Content.ReadAsStringAsync(ct);
             Console.WriteLine($"⚠️ Index {fieldName} : {err}");
-            // Ne pas throw — l'index peut déjà exister
         }
     }
 
@@ -94,12 +90,10 @@ public class QdrantService : IQdrantService
         var list = points.ToList();
         if (list.Count == 0) return;
 
-        // Vérifie la dimension avant d'envoyer
         var firstDim = list[0].Vector?.Length ?? 0;
         if (firstDim != _vectorSize)
             throw new InvalidOperationException(
-                $"Dimension mismatch: vecteur={firstDim} mais collection attend {_vectorSize}. " +
-                $"Vérifiez que le modèle d'embedding et VectorSize dans appsettings sont cohérents.");
+                $"Dimension mismatch: vecteur={firstDim} mais collection attend {_vectorSize}.");
 
         var body = new
         {
@@ -122,23 +116,30 @@ public class QdrantService : IQdrantService
 
         Console.WriteLine($"✅ {list.Count} points indexés dans '{_collectionName}'");
     }
-    public async Task<bool> DeletePointsByDocumentIdAsync(Guid documentId, CancellationToken ct = default)
+
+    public async Task<bool> DeletePointsByDocumentIdAsync(
+        Guid documentId, CancellationToken ct = default)
+        => await DeleteByPayloadMatchAsync("document_id", documentId.ToString(), ct);
+
+    // ← NOUVEAU
+    public async Task<bool> DeletePointsBySourceUrlAsync(
+        string sourceUrl, CancellationToken ct = default)
+        => await DeleteByPayloadMatchAsync("source_url", sourceUrl, ct);
+
+    // ── Méthode générique privée ──────────────────────────────────────────────
+    private async Task<bool> DeleteByPayloadMatchAsync(
+        string key, string value, CancellationToken ct)
     {
         try
         {
-            // Payload filter : supprime tous les points où "document_id" correspond
             var body = new
             {
                 filter = new
                 {
                     must = new[]
                     {
-                    new
-                    {
-                        key = "document_id", // Assure-toi que c'est bien la clé stockée dans ton payload lors de l'upsert
-                        match = new { value = documentId.ToString() }
+                        new { key = key, match = new { value = value } }
                     }
-                }
                 }
             };
 
@@ -148,16 +149,16 @@ public class QdrantService : IQdrantService
             if (!response.IsSuccessStatusCode)
             {
                 var error = await response.Content.ReadAsStringAsync(ct);
-                Console.WriteLine($"❌ Échec de la suppression Qdrant : {error}");
+                Console.WriteLine($"❌ Échec suppression Qdrant [{key}={value}] : {error}");
                 return false;
             }
 
-            Console.WriteLine($"🗑️ Chunks liés au document {documentId} supprimés avec succès de Qdrant.");
+            Console.WriteLine($"🗑️ Points Qdrant supprimés [{key}={value}]");
             return true;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"❌ Erreur lors de la suppression dans Qdrant : {ex.Message}");
+            Console.WriteLine($"❌ Erreur Qdrant delete : {ex.Message}");
             return false;
         }
     }

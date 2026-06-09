@@ -1,0 +1,6 @@
+@MonRAG.Notifications_HostAddress = http://localhost:5115
+
+GET {{MonRAG.Notifications_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

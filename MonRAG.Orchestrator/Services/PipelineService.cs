@@ -1,3 +1,5 @@
+
+
 using Azure;
 using Azure.AI.OpenAI;
 using Microsoft.Extensions.Options;
@@ -10,23 +12,54 @@ using OpenAIChatMessage = OpenAI.Chat.ChatMessage;
 
 namespace MonRAG.Orchestrator.Services;
 
+public interface ILowConfidenceNotifier
+{
+    Task NotifyAsync(LowConfidenceEvent evt, CancellationToken ct = default);
+}
+
+public record LowConfidenceEvent
+{
+    public required string Question { get; init; }
+    public required string Collection { get; init; }
+    public required double MaxScore { get; init; }
+    public required double Threshold { get; init; }
+    public int SourceCount { get; init; }
+    public DateTimeOffset OccurredAt { get; init; } = DateTimeOffset.UtcNow;
+
+    // Réponse LLM — remplie après StreamLLMAsync, vide si on notifie avant
+    public string? Answer { get; init; }
+
+    // ID de la conversation (vient de PipelineRequest.ConversationId)
+    public string? ConversationId { get; init; }
+
+    // Lien cliquable vers le frontend — construit dans PipelineController
+    public string? ConversationUrl { get; init; }
+}
+
+
 public class PipelineService
 {
     private readonly IntelAIClient _intel;
     private readonly AzureOpenAIClient _azureOpenAI;
     private readonly AzureOpenAIConfig _azureConfig;
-    private readonly PipelineConfigClient _configClient;   // ← NOUVEAU
+    private readonly PipelineConfigClient _configClient;
+    private readonly ILowConfidenceNotifier _notifier;       // ← NOUVEAU
     private readonly ILogger<PipelineService> _logger;
+
+    private static string CleanLLMToken(string token)
+        => token.Normalize(System.Text.NormalizationForm.FormC);
 
     public PipelineService(
         IntelAIClient intel,
         IOptions<AzureOpenAIConfig> azureOptions,
-        PipelineConfigClient configClient,                     // ← injecté
+        PipelineConfigClient configClient,
+        ILowConfidenceNotifier notifier,                     // ← injecté
         ILogger<PipelineService> logger)
     {
         _intel = intel ?? throw new ArgumentNullException(nameof(intel));
         _azureConfig = azureOptions?.Value ?? throw new ArgumentNullException(nameof(azureOptions));
         _configClient = configClient ?? throw new ArgumentNullException(nameof(configClient));
+        _notifier = notifier ?? throw new ArgumentNullException(nameof(notifier));
         _logger = logger;
 
         if (string.IsNullOrWhiteSpace(_azureConfig.Endpoint) ||
@@ -39,18 +72,20 @@ public class PipelineService
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    // PHASE 1 : Embedding → Retrieval → Reranking
-    //           Les paramètres top_k, top_n, score_threshold viennent du panneau Admin
+    // PHASE 1 : Embedding → Retrieval → Reranking + Low-confidence alert
     // ────────────────────────────────────────────────────────────────────────
     public async Task<(List<RerankedDoc> Sources, string Context, string? Error)>
-        PrepareAsync(string question, string collection, CancellationToken ct)
+        PrepareAsync(
+            string question,
+            string collection,
+            CancellationToken ct,
+            string? conversationId = null)   // ← optionnel, pour enrichir l'email
     {
-        // ── Lecture config Admin (mise en cache 30 s) ──────────────────────
         var cfg = await _configClient.GetAsync(ct);
 
         _logger.LogInformation(
-            "📋 Config pipeline → topK={K} topN={N} scoreThreshold={S} temperature={T}",
-            cfg.RetrieverK, cfg.TopN, cfg.ScoreThreshold, cfg.Temperature);
+            "📋 Config pipeline → topK={K} topN={N} scoreThreshold={S} temperature={T} lowConfThreshold={LC}",
+            cfg.RetrieverK, cfg.TopN, cfg.ScoreThreshold, cfg.Temperature, cfg.LowConfidenceThreshold);
 
         // 1. Embedding
         List<float> embedding;
@@ -61,7 +96,7 @@ public class PipelineService
             return (new(), "", "Service d'embedding indisponible.");
         }
 
-        // 2. Retrieval — top_k et score_threshold depuis le panneau Admin
+        // 2. Retrieval
         List<DocumentChunk> docs;
         try
         {
@@ -69,7 +104,7 @@ public class PipelineService
                 query: question,
                 embedding: embedding,
                 collection: collection,
-                topK: cfg.RetrieverK,          // ← depuis Admin (clé "k")
+                topK: cfg.RetrieverK,
                 ct: ct);
         }
         catch (Exception ex)
@@ -81,21 +116,19 @@ public class PipelineService
         if (docs.Count == 0)
             return (new(), "", "Aucun document pertinent trouvé.");
 
-        // Filtre optionnel par score si score_threshold > 0
         if (cfg.ScoreThreshold > 0)
             docs = docs.Where(d => d.Score >= cfg.ScoreThreshold).ToList();
 
         if (docs.Count == 0)
             return (new(), "", "Aucun document au-dessus du seuil de pertinence.");
 
-        // 3. Reranking — top_n depuis le panneau Admin
+        // 3. Reranking
         var topDocs = await _intel.RerankAsync(
             query: question,
             documents: docs,
-            topN: cfg.TopN,                     // ← depuis Admin (clé "top_n")
+            topN: cfg.TopN,
             ct: ct);
 
-        // Filtre optionnel rerank_score_threshold
         if (cfg.RerankScoreThreshold.HasValue)
             topDocs = topDocs.Where(d => d.Score >= cfg.RerankScoreThreshold.Value).ToList();
 
@@ -110,14 +143,14 @@ public class PipelineService
         foreach (var s in sources)
             _logger.LogInformation("Source → File={F} Page={P} Score={S:F3}",
                 s.FileName, s.PageNumber, s.Score);
+        
 
         var context = string.Join("\n\n---\n\n", topDocs.Select(d => d.Text));
         return (sources, context, null);
     }
 
     // ────────────────────────────────────────────────────────────────────────
-    // PHASE 2 : LLM streaming
-    //           Prompt templates + paramètres LLM depuis le panneau Admin
+    // PHASE 2 : LLM streaming — inchangé
     // ────────────────────────────────────────────────────────────────────────
     public async IAsyncEnumerable<string> StreamLLMAsync(
         string question,
@@ -125,7 +158,6 @@ public class PipelineService
         List<ConversationTurn> history,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        // ── Config (cache chaud = même requête que PrepareAsync) ──────────
         PipelineSettings cfg;
         try { cfg = await _configClient.GetAsync(ct); }
         catch { cfg = new PipelineSettings(); }
@@ -137,14 +169,6 @@ public class PipelineService
         {
             var chatClient = _azureOpenAI.GetChatClient(_azureConfig.DeploymentName);
 
-            // ── Placeholders requis par le frontend Intel (validation stricte) ──
-            // Le frontend valide que les deux templates contiennent EXACTEMENT :
-            //   {user_prompt}           → la question de l'utilisateur
-            //   {reranked_docs}         → les chunks récupérés (contexte RAG)
-            //   {conversation_history}  → l'historique formaté
-            // Aucun autre placeholder n'est accepté.
-
-            // Formate l'historique en texte lisible
             var historyText = history.TakeLast(5).Any()
                 ? string.Join("\n", history.TakeLast(5)
                     .Select(t => $"User: {t.Question}\nAssistant: {t.Answer}"))
@@ -159,32 +183,22 @@ public class PipelineService
             var systemPrompt = Fill(cfg.SystemPromptTemplate, question, context, historyText);
             var userMessage = Fill(cfg.UserPromptTemplate, question, context, historyText);
 
-            // L'historique est désormais dans le prompt template — on n'ajoute plus
-            // les tours précédents comme messages séparés pour éviter la duplication.
             var messages = new List<OpenAIChatMessage>
             {
-                new SystemChatMessage(systemPrompt)
+                new SystemChatMessage(systemPrompt),
+                new UserChatMessage(userMessage),
             };
-            messages.Add(new UserChatMessage(userMessage));
 
-            // ── Paramètres LLM depuis le panneau Admin ─────────────────────
-            // ⚠️  Sur GPT-4o et modèles o-series, Azure OpenAI rejette "max_tokens"
-            //     avec HTTP 400. Le SDK envoie MaxOutputTokenCount comme "max_tokens"
-            //     sur les anciennes versions. La solution la plus sûre : ne pas le
-            //     passer — Azure applique sa propre limite par défaut (4096 tokens).
-            //     Si votre déploiement accepte max_completion_tokens (SDK >= 2.1),
-            //     décommentez la ligne MaxOutputTokenCount ci-dessous.
             var options = new ChatCompletionOptions
             {
                 Temperature = (float)cfg.Temperature,
                 TopP = (float)cfg.TopP,
                 FrequencyPenalty = (float)Math.Max(0, Math.Min(2, cfg.RepetitionPenalty - 1.0)),
-                // MaxOutputTokenCount = cfg.MaxNewTokens,  ← décommenter si SDK >= 2.1
             };
 
             _logger.LogInformation(
-                "🤖 LLM → maxTokens={M} temp={T} topP={P} system='{S}'",
-                cfg.MaxNewTokens, cfg.Temperature, cfg.TopP,
+                "🤖 LLM → temp={T} topP={P} system='{S}'",
+                cfg.Temperature, cfg.TopP,
                 cfg.SystemPromptTemplate[..Math.Min(60, cfg.SystemPromptTemplate.Length)]);
 
             stream = chatClient.CompleteChatStreamingAsync(messages, options, cancellationToken: ct);
@@ -201,6 +215,53 @@ public class PipelineService
         await foreach (var update in stream!.WithCancellation(ct))
             foreach (var part in update.ContentUpdate)
                 if (!string.IsNullOrEmpty(part.Text))
-                    yield return part.Text;
+                    yield return CleanLLMToken(part.Text);
     }
+    
+
+    // ────────────────────────────────────────────────────────────────────────────
+    // Notification low-confidence — appelée depuis PipelineController
+    // après que la réponse complète a été streamée au frontend.
+    // ────────────────────────────────────────────────────────────────────────────
+    public async Task NotifyIfLowConfidenceAsync(
+        string question,
+        string collection,
+        List<RerankedDoc> sources,
+        string answer,
+        string? conversationId,
+        string? conversationUrl,
+        CancellationToken ct)
+    {
+        if (sources.Count == 0) return;
+
+        PipelineSettings cfg;
+        try { cfg = await _configClient.GetAsync(ct); }
+        catch { return; }
+
+        if (cfg.LowConfidenceThreshold <= 0) return;
+
+        var maxScore = sources.Max(s => s.Score);
+        if (maxScore >= cfg.LowConfidenceThreshold) return;
+
+        _logger.LogWarning(
+            "⚠️ Low-confidence response → maxScore={Score:F3} < threshold={Threshold:F3}",
+            maxScore, cfg.LowConfidenceThreshold);
+
+        // Fire-and-forget avec CancellationToken.None :
+        // la réponse est déjà envoyée au client, on ne veut pas
+        // que l'annulation de la requête HTTP coupe l'envoi de l'email.
+        _ = _notifier.NotifyAsync(new LowConfidenceEvent
+        {
+            Question = question,
+            Collection = collection,
+            MaxScore = maxScore,
+            Threshold = cfg.LowConfidenceThreshold,
+            SourceCount = sources.Count,
+            Answer = answer,
+            ConversationId = conversationId,
+            ConversationUrl = conversationUrl,
+        }, CancellationToken.None);
+    }
+
+   
 }

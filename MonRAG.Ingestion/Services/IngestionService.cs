@@ -4,6 +4,8 @@ using MonRAG.Ingestion.Data;           // ton DbContext
 using MonRAG.Shared.Models;
 using System.Net.Http.Json;
 using System.Text.Json.Serialization;
+    using System.Text.Json;
+using MonRAG.Ingestion.Models;        // SplitResponseDto, Chunk, QdrantPoint
 
 namespace MonRAG.Ingestion.Services;
 
@@ -11,7 +13,6 @@ public interface IIngestionService
 {
     Task<bool> ProcessDocumentAsync(IFormFile file, string? userId = null);
     Task<List<DocumentMetadata>> GetAllFilesAsync(string? status = null);
-    Task<List<DocumentMetadata>> GetAllLinksAsync();
     Task<bool> RetryDocumentAsync(Guid documentId);
     Task<bool> DeleteDocumentAsync(Guid id);
     Task<DocumentMetadata?> GetDocumentByIdAsync(Guid id);
@@ -156,7 +157,7 @@ public class IngestionService : IIngestionService
     List<Chunk> chunks, Guid documentId, string originalFileName)
     {
         var texts = chunks.Select(c => c.Text).ToList();
-        var vectors = await GetEmbeddingsBatchAsync(texts);
+        var vectors = await GetEmbeddingsBatchAsync(texts, CancellationToken.None);
 
         return chunks.Zip(vectors, (chunk, vector) => new QdrantPoint
         {
@@ -181,19 +182,31 @@ public class IngestionService : IIngestionService
 
 
 
-    private async Task<List<float[]>> GetEmbeddingsBatchAsync(List<string> texts)
+    private async Task<List<float[]>> GetEmbeddingsBatchAsync(
+    List<string> texts, CancellationToken ct)
     {
-        var response = await _embeddingClient.PostAsJsonAsync("/v1/embeddings", new { input = texts });
-        response.EnsureSuccessStatusCode();
+        const int batchSize = 50;
+        var allEmbeddings = new List<float[]>();
 
-        var result = await response.Content.ReadFromJsonAsync<EmbeddingServiceResponse>()
-                     ?? throw new Exception("Réponse embedding vide");
+        for (int i = 0; i < texts.Count; i += batchSize)
+        {
+            var batch = texts.Skip(i).Take(batchSize).ToList();
+            var response = await _embeddingClient.PostAsJsonAsync(
+                "/v1/embeddings", new { input = batch }, ct);
+            response.EnsureSuccessStatusCode();
 
-        return result.Embeddings;
+            var result = await response.Content.ReadFromJsonAsync<EmbeddingServiceResponse>(
+                cancellationToken: ct)
+                ?? throw new InvalidOperationException("Réponse embedding vide");
+
+            allEmbeddings.AddRange(result.Embeddings);
+        }
+
+        return allEmbeddings;
     }
 
-    
-    
+
+
 
     private class EmbeddingServiceResponse
     {
@@ -218,7 +231,7 @@ public class IngestionService : IIngestionService
 
     public async Task<List<DocumentMetadata>> GetAllFilesAsync(string? status = null)
     {
-        var query = _dbContext.Documents.AsQueryable();
+        var query = _dbContext.Documents.Where(d => d.SourceType == "file");
 
         if (!string.IsNullOrEmpty(status))
             query = query.Where(d => d.Status == status);
@@ -227,12 +240,9 @@ public class IngestionService : IIngestionService
             .OrderByDescending(d => d.UploadDate)
             .ToListAsync();
     }
+    
 
-    public async Task<List<DocumentMetadata>> GetAllLinksAsync()
-    {
-        // À implémenter plus tard quand tu auras les links
-        return new List<DocumentMetadata>();
-    }
+
 
     public async Task<bool> RetryDocumentAsync(Guid documentId)
     {

@@ -1,13 +1,14 @@
-﻿using Microsoft.Extensions.Caching.Memory;
+﻿// MonRAG.Orchestrator/Services/PipelineConfigClient.cs
+//
+// Récupère la configuration depuis MonRAG.Admin et la mappe sur PipelineSettings.
+// Cache 30 s (configurable) pour ne pas surcharger l'Admin.
+
+using Microsoft.Extensions.Caching.Memory;
 using MonRAG.Shared.Models;
 using System.Text.Json;
 
 namespace MonRAG.Orchestrator.Services;
 
-/// <summary>
-/// Récupère la configuration pipeline depuis MonRAG.Admin (:5004)
-/// et la met en cache pendant 30 secondes pour ne pas surcharger l'Admin.
-/// </summary>
 public class PipelineConfigClient
 {
     private readonly HttpClient _http;
@@ -44,7 +45,6 @@ public class PipelineConfigClient
         return fresh;
     }
 
-    /// <summary>Force le rechargement au prochain appel (utile après un SaveConfig).</summary>
     public void Invalidate() => _cache.Remove(CacheKey);
 
     // ── Fetch ─────────────────────────────────────────────────────────────────
@@ -57,21 +57,24 @@ public class PipelineConfigClient
             response.EnsureSuccessStatusCode();
 
             var raw = await response.Content.ReadAsStringAsync(ct);
-
-            // L'Admin retourne un Dictionary<string, object> plat
             var dict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(raw, JsonOpts)
                        ?? new();
 
-            return MapToConfig(dict);
+            var settings = MapToConfig(dict);
+            _logger.LogInformation(
+                "✅ Config Admin chargée — guardrailIn={GI} guardrailOut={GO} topK={K} topN={N}",
+                settings.InputGuardrailEnabled, settings.OutputGuardrailEnabled,
+                settings.RetrieverK, settings.TopN);
+            return settings;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "⚠️ Impossible de lire la config Admin → valeurs par défaut.");
-            return new PipelineSettings();  // fallback: valeurs par défaut du record
+            _logger.LogWarning(ex, "⚠️ Admin inaccessible → valeurs par défaut");
+            return new PipelineSettings();
         }
     }
 
-    // ── Mapping dict plat → PipelineSettings ───────────────────────────────────
+    // ── Mapping dict plat → PipelineSettings ─────────────────────────────────
 
     private static PipelineSettings MapToConfig(Dictionary<string, JsonElement> d)
     {
@@ -81,6 +84,13 @@ public class PipelineConfigClient
             try { return el.Deserialize<T>() ?? fallback; }
             catch { return fallback; }
         }
+
+        // ── Guardrails : active si au moins 1 scanner est enabled ─────────────
+        bool InputGuardrailEnabled = IsAnyGuardrailScannerEnabled(d, "input_guardrail_params");
+        bool OutputGuardrailEnabled = IsAnyGuardrailScannerEnabled(d, "output_guardrail_params");
+        var inputGuardrailParams = Get("input_guardrail_params", new Dictionary<string, JsonElement>());
+
+        var outputGuardrailParams = Get("output_guardrail_params", new Dictionary<string, JsonElement>());
 
         return new PipelineSettings
         {
@@ -104,14 +114,46 @@ public class PipelineConfigClient
             TopN = Get("top_n", 3),
             RerankScoreThreshold = Get<double?>("rerank_score_threshold", null),
 
-            // Prompts
+            // Guardrails (flag calculé)
+
+            InputGuardrailParams = inputGuardrailParams,
+            OutputGuardrailParams = outputGuardrailParams,
+
+            // Prompts (depuis Admin → template stocké en DB via PipelineConfigService)
             SystemPromptTemplate = Get("system_prompt_template",
                 "Tu es un assistant IA expert spécialisé dans les documents financiers et réglementaires.\n" +
-        "Utilise uniquement les documents suivants pour répondre :\n{reranked_docs}\n\n" +
-        "Historique de la conversation :\n{conversation_history}"),
+                "Utilise uniquement les documents suivants pour répondre :\n{reranked_docs}\n\n" +
+                "Historique de la conversation :\n{conversation_history}"),
 
-            UserPromptTemplate = Get("user_prompt_template",
-                "{user_prompt}")
+            UserPromptTemplate = Get("user_prompt_template", "{user_prompt}"),
+
+            // Low-confidence
+            LowConfidenceThreshold = Get("low_confidence_threshold", 0.0),
         };
+    }
+
+    /// <summary>
+    /// Parcourt guardrail_params et retourne true si au moins un scanner
+    /// a "enabled": true.  Utilisé pour activer/désactiver le passage
+    /// par le microservice Guardrails.
+    /// </summary>
+    private static bool IsAnyGuardrailScannerEnabled(
+        Dictionary<string, JsonElement> d, string paramKey)
+    {
+        if (!d.TryGetValue(paramKey, out var el)) return false;
+
+        try
+        {
+            foreach (var scanner in el.EnumerateObject())
+            {
+                if (scanner.Value.ValueKind == JsonValueKind.Object &&
+                    scanner.Value.TryGetProperty("enabled", out var enabledEl) &&
+                    enabledEl.GetBoolean())
+                    return true;
+            }
+        }
+        catch { /* malformed JSON — on ignore */ }
+
+        return false;
     }
 }

@@ -1,5 +1,6 @@
 ﻿using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace MonRAG.Shared.Models;
@@ -36,9 +37,13 @@ public class PipelineConfig
 /// Configuration complète du pipeline RAG lue depuis MonRAG.Admin.
 /// Tous les champs correspondent aux clés stockées par PipelineConfigService.
 /// </summary>
+// MonRAG.Shared/Models/PipelineSettings.cs
+// Miroir côté .NET de la config stockée dans MonRAG.Admin.
+// Valeurs par défaut = fallback si Admin est inaccessible.
+
 public class PipelineSettings
 {
-    // ── LLM ──────────────────────────────────────────────────────────────────
+    // ── LLM ───────────────────────────────────────────────────────────────────
     public int MaxNewTokens { get; set; } = 1024;
     public int TopK { get; set; } = 50;
     public double TopP { get; set; } = 0.95;
@@ -47,27 +52,44 @@ public class PipelineSettings
     public bool Stream { get; set; } = true;
 
     // ── Retriever ─────────────────────────────────────────────────────────────
-    public int RetrieverK { get; set; } = 10;   // clé "k"
+    public int RetrieverK { get; set; } = 10;
     public string SearchType { get; set; } = "similarity";
-    public double? DistanceThreshold { get; set; } = null;
+    public double? DistanceThreshold { get; set; }
     public int FetchK { get; set; } = 20;
     public double LambdaMult { get; set; } = 0.5;
     public double ScoreThreshold { get; set; } = 0.5;
 
     // ── Reranker ──────────────────────────────────────────────────────────────
     public int TopN { get; set; } = 3;
-    public double? RerankScoreThreshold { get; set; } = null;
+    public double? RerankScoreThreshold { get; set; }
+
+    // ── Guardrails ────────────────────────────────────────────────────────────
+    // Calculé par PipelineConfigClient : true si au moins 1 scanner est enabled
+    public bool InputGuardrailEnabled =>
+    InputGuardrailParams.Any(kv =>
+        kv.Value.TryGetProperty("enabled", out var e) && e.GetBoolean());
+
+    public bool OutputGuardrailEnabled =>
+        OutputGuardrailParams.Any(kv =>
+            kv.Value.TryGetProperty("enabled", out var e) && e.GetBoolean());
 
     // ── Prompts ───────────────────────────────────────────────────────────────
     public string SystemPromptTemplate { get; set; } =
-        // Contient {reranked_docs} et {conversation_history} — requis par le frontend Intel
         "Tu es un assistant IA expert spécialisé dans les documents financiers et réglementaires.\n" +
         "Utilise uniquement les documents suivants pour répondre :\n{reranked_docs}\n\n" +
         "Historique de la conversation :\n{conversation_history}";
 
-    // Contient {user_prompt} — requis par le frontend Intel
     public string UserPromptTemplate { get; set; } = "{user_prompt}";
-    public double LowConfidenceThreshold { get; init; } = 0.30;
+
+    // ── Low-confidence ────────────────────────────────────────────────────────
+    /// <summary>
+    /// Score max en dessous duquel une notification est envoyée.
+    /// 0 = désactivé.
+    /// </summary>
+    public double LowConfidenceThreshold { get; set; } = 0.0;
+    public Dictionary<string, JsonElement> InputGuardrailParams { get; set; } = new();
+
+    public Dictionary<string, JsonElement> OutputGuardrailParams { get; set; } = new();
 }
 
 public class AzureOpenAIConfig

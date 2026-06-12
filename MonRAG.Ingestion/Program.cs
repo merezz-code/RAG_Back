@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi;
 using MonRAG.Ingestion.Data;
 using MonRAG.Ingestion.Services;
+using MonRAG.Shared.HttpClients;
 using MonRAG.Shared.Models;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -35,9 +36,14 @@ var pythonServices = builder.Configuration.GetSection("PythonServices");
 builder.Services.AddHttpClient("TextExtractor", c => c.BaseAddress = new Uri(pythonServices["TextExtractor"]!));
 builder.Services.AddHttpClient("TextSplitter", c => c.BaseAddress = new Uri(pythonServices["TextSplitter"]!));
 builder.Services.AddHttpClient("Embedding", c => {
-    c.BaseAddress = new Uri(builder.Configuration["PythonServices:Embedding"]!);
+    c.BaseAddress = new Uri(pythonServices["Embedding"]!);
     c.Timeout = TimeSpan.FromSeconds(300);
 });
+builder.Services.AddHttpClient("LateChunking", c => {
+    c.BaseAddress = new Uri(pythonServices["LateChunking"]!);
+    c.Timeout = TimeSpan.FromSeconds(300);
+});
+
 builder.Services.AddHttpClient("Qdrant");
 
 // Crawler HTTP pour les URLs externes
@@ -50,6 +56,7 @@ builder.Services.AddHttpClient("Crawler", c =>
 // Services
 builder.Services.AddScoped<IQdrantService, QdrantService>();
 builder.Services.AddScoped<IIngestionService, IngestionService>();
+builder.Services.AddScoped<IntelAIClient>();
 // ── HTTP Client pour le crawl web ─────────────────────────────────────────
 builder.Services.AddHttpClient("WebCrawler", client =>
 {

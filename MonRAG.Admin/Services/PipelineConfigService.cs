@@ -134,57 +134,34 @@ public class PipelineConfigService : IPipelineConfigService
             system_prompt_template = "You are a helpful assistant.",
 
             // Input Guard
-            input_guardrail_params = new
-            {
-                prompt_injection_scanner = new { enabled = false },
-                ban_substrings_scanner = new
-                {
-                    enabled = false,
-                    substrings = Array.Empty<string>()
-                },
-                code_scanner = new { enabled = false },
-                invisible_text_scanner = new { enabled = false },
-                regex_scanner = new
-                {
-                    enabled = false,
-                    patterns = Array.Empty<string>()
-                },
-                secrets_scanner = new { enabled = false },
-                sentiment_scanner = new { enabled = false, threshold = 0.0 },
-                token_limit_scanner = new { enabled = false, max_tokens = 1000 },
-                toxicity_scanner = new
-                {
-                    enabled = false,
-                    threshold = 0.5,
-                    match_type = "full_match"
-                }
-            },
-
-            // Output Guard
+            // Output Guard  
             output_guardrail_params = new
             {
-                prompt_injection_scanner = new { enabled = false },
-                ban_substrings_scanner = new
-                {
-                    enabled = false,
-                    substrings = Array.Empty<string>()
-                },
-                code_scanner = new { enabled = false },
-                invisible_text_scanner = new { enabled = false },
-                regex_scanner = new
-                {
-                    enabled = false,
-                    patterns = Array.Empty<string>()
-                },
-                secrets_scanner = new { enabled = false },
-                sentiment_scanner = new { enabled = false, threshold = 0.0 },
-                token_limit_scanner = new { enabled = false, max_tokens = 1000 },
-                toxicity_scanner = new
-                {
-                    enabled = false,
-                    threshold = 0.5,
-                    match_type = "full_match"
-                }
+                prompt_injection = new { enabled = false, threshold = (double?)null, match_type = "full" },
+                ban_substrings = new { enabled = false, substrings = (string?)null, match_type = "str", case_sensitive = false, redact = false, contains_all = false },
+                code = new { enabled = false, threshold = (double?)null, languages = (string?)null },
+                invisible_text = new { enabled = false },
+                regex = new { enabled = false, patterns = (string?)null, match_type = "all", redact = false },
+                ban_topics = new { enabled = false, topics = (string?)null, threshold = (double?)null },
+                secrets = new { enabled = false, redact_mode = "all" },
+                sentiment = new { enabled = false, threshold = (double?)null },
+                token_limit = new { enabled = false, limit = (int?)null },
+                toxicity = new { enabled = false, threshold = (double?)null, match_type = "full" }
+            },
+
+            // Input Guard — même chose
+            input_guardrail_params = new
+            {
+                prompt_injection = new { enabled = true, threshold = (double?)null, match_type = "full" },
+                ban_substrings = new { enabled = false, substrings = (string?)null, match_type = "str", case_sensitive = false, redact = false, contains_all = false },
+                code = new { enabled = false, threshold = (double?)null, languages = (string?)null },
+                invisible_text = new { enabled = false },
+                regex = new { enabled = false, patterns = (string?)null, match_type = "all", redact = false },
+                ban_topics = new { enabled = false, topics = (string?)null, threshold = (double?)null },
+                secrets = new { enabled = false, redact_mode = "all" },
+                sentiment = new { enabled = false, threshold = (double?)null },
+                token_limit = new { enabled = false, limit = (int?)null },
+                toxicity = new { enabled = false, threshold = (double?)null, match_type = "full" }
             }
         });
 

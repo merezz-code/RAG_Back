@@ -17,7 +17,7 @@ public class AdminController : ControllerBase
         _logger = logger;
     }
 
-   
+
     [HttpGet("/api/v1/chatqa/status")]
     public IActionResult GetStatus()
     {
@@ -99,7 +99,7 @@ public class AdminController : ControllerBase
                     top_n = 3,
                     user_prompt_template = "User: {query}",
                     system_prompt_template = "You are a helpful assistant.",
-                    // Structure complète pour input_guard
+
                     input_guardrail_params = new
                     {
                         prompt_injection = new { enabled = true, threshold = (double?)null, match_type = "full" },
@@ -125,12 +125,12 @@ public class AdminController : ControllerBase
                         sentiment = new { enabled = false, threshold = (double?)null },
                         token_limit = new { enabled = false, limit = (int?)null },
                         toxicity = new { enabled = false, threshold = (double?)null, match_type = "full" }
-                    },
+                    }
                 }
             }
         });
     }
-    
+
     [HttpGet("api/admin/pipeline/config")]
     public async Task<IActionResult> GetConfig()
     {
@@ -146,7 +146,7 @@ public class AdminController : ControllerBase
         }
     }
 
-    
+
     [HttpPost("api/admin/pipeline/config")]
     public async Task<IActionResult> SaveConfig([FromBody] JsonElement body)
     {
@@ -193,31 +193,22 @@ public class AdminController : ControllerBase
 
             foreach (var item in body)
             {
-                switch (item.Name?.ToLower())
+                // input_guard et output_guard → on wrappe dans input/output_guardrail_params
+                if (item.Name?.ToLower() == "input_guard")
                 {
-                    case "input_guard":
-                        var inputMapped = MapGuardArgs(item.Data);
-                        foreach (var kv in inputMapped)
-                        {
-                            backendPayload[kv.Key] = JsonSerializer.SerializeToElement(kv.Value);
-                        }
-                        break;
-
-                    case "output_guard":
-                        var outputMapped = MapGuardArgs(item.Data);
-                        foreach (var kv in outputMapped)
-                        {
-                            backendPayload[kv.Key] = JsonSerializer.SerializeToElement(kv.Value);
-                        }
-                        break;
-
-                    default:
-                        // llm, retriever, reranker, prompt_template, etc.
-                        foreach (var prop in item.Data.EnumerateObject())
-                        {
-                            backendPayload[prop.Name] = prop.Value.Clone();
-                        }
-                        break;
+                    backendPayload["input_guardrail_params"] =
+                        JsonSerializer.SerializeToElement(item.Data);
+                }
+                else if (item.Name?.ToLower() == "output_guard")
+                {
+                    backendPayload["output_guardrail_params"] =
+                        JsonSerializer.SerializeToElement(item.Data);
+                }
+                else
+                {
+                    // llm, retriever, reranker, prompt_template — clés plates
+                    foreach (var prop in item.Data.EnumerateObject())
+                        backendPayload[prop.Name] = prop.Value.Clone();
                 }
             }
 
@@ -226,42 +217,14 @@ public class AdminController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Erreur lors de ChangeArguments");
+            _logger.LogError(ex, "Erreur ChangeArguments");
             return StatusCode(500, new { error = ex.Message });
         }
     }
 
     // ─── Helpers ───────────────────────────────────────────────────────────
 
-    private static Dictionary<string, object> MapGuardArgs(JsonElement data)
-    {
-        var keyMap = new Dictionary<string, string>
-        {
-            ["prompt_injection"] = "prompt_injection_scanner",
-            ["ban_substrings"] = "ban_substrings_scanner",
-            ["code"] = "code_scanner",
-            ["invisible_text"] = "invisible_text_scanner",
-            ["regex"] = "regex_scanner",
-            ["secrets"] = "secrets_scanner",
-            ["sentiment"] = "sentiment_scanner",
-            ["token_limit"] = "token_limit_scanner",
-            ["toxicity"] = "toxicity_scanner",
-            // Ajoute d'autres si nécessaire
-        };
 
-        var result = new Dictionary<string, object>();
-
-        foreach (var prop in data.EnumerateObject())
-        {
-            var backendKey = keyMap.TryGetValue(prop.Name, out var mapped)
-                ? mapped
-                : prop.Name;
-
-            result[backendKey] = prop.Value;   // On garde la valeur telle quelle (objet)
-        }
-
-        return result;
-    }
 
     private static object GetDefaultParameters() => new
     {
@@ -271,26 +234,44 @@ public class AdminController : ControllerBase
         temperature = 0.7,
         repetition_penalty = 1.05,
         stream = true,
+        search_type = "similarity",
+        k = 10,
+        distance_threshold = (double?)null,
+        fetch_k = 20,
+        lambda_mult = 0.5,
+        score_threshold = 0.5,
+        rerank_score_threshold = (double?)null,
+        top_n = 3,
+        user_prompt_template = "User: {query}",
+        system_prompt_template = "You are a helpful assistant.",
         input_guardrail_params = new
         {
-            prompt_injection_scanner = new { enabled = false },
-            ban_substrings_scanner = new { enabled = false, substrings = new string[] { } },
-            code_scanner = new { enabled = false },
-            invisible_text_scanner = new { enabled = false },
-            regex_scanner = new { enabled = false, patterns = new string[] { } },
-            secrets_scanner = new { enabled = false },
-            sentiment_scanner = new { enabled = false, threshold = -0.5 },
-            token_limit_scanner = new { enabled = false, limit = 1000 },
-            toxicity_scanner = new { enabled = false, threshold = 0.5, match_type = "full_match" }
+            prompt_injection = new { enabled = true, threshold = (double?)null, match_type = "full" },
+            ban_substrings = new { enabled = false, substrings = (string?)null, match_type = "str", case_sensitive = false, redact = false, contains_all = false },
+            code = new { enabled = false, threshold = (double?)null, languages = (string?)null },
+            invisible_text = new { enabled = false },
+            regex = new { enabled = false, patterns = (string?)null, match_type = "all", redact = false },
+            ban_topics = new { enabled = false, topics = (string?)null, threshold = (double?)null },
+            secrets = new { enabled = false, redact_mode = "all" },
+            sentiment = new { enabled = false, threshold = (double?)null },
+            token_limit = new { enabled = false, limit = (int?)null },
+            toxicity = new { enabled = false, threshold = (double?)null, match_type = "full" }
         },
         output_guardrail_params = new
         {
-            prompt_injection_scanner = new { enabled = false },
-            toxicity_scanner = new { enabled = false, threshold = 0.5, match_type = "full_match" }
-            // Ajoute les autres scanners si besoin
+            prompt_injection = new { enabled = false, threshold = (double?)null, match_type = "full" },
+            ban_substrings = new { enabled = false, substrings = (string?)null, match_type = "str", case_sensitive = false, redact = false, contains_all = false },
+            code = new { enabled = false, threshold = (double?)null, languages = (string?)null },
+            invisible_text = new { enabled = false },
+            regex = new { enabled = false, patterns = (string?)null, match_type = "all", redact = false },
+            ban_topics = new { enabled = false, topics = (string?)null, threshold = (double?)null },
+            secrets = new { enabled = false, redact_mode = "all" },
+            sentiment = new { enabled = false, threshold = (double?)null },
+            token_limit = new { enabled = false, limit = (int?)null },
+            toxicity = new { enabled = false, threshold = (double?)null, match_type = "full" }
         }
     };
 }
 
-// DTO
-public record ChangeArgumentsItem(string Name, JsonElement Data);
+    // DTO
+    public record ChangeArgumentsItem(string Name, JsonElement Data);

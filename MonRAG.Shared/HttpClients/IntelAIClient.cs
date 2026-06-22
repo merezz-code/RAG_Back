@@ -112,7 +112,7 @@ public sealed class IntelAIClient
             scannerParams
         );
 
-    var res = await _guardrails.PostAsJsonAsync("/v1/guardrail/check", req, JsonOpts, ct);
+        var res = await _guardrails.PostAsJsonAsync("/v1/guardrail/check", req, JsonOpts, ct);
         await EnsureSuccessAsync(res, $"Guardrail/{checkType}", ct);
 
         var body = await res.Content.ReadFromJsonAsync<PyGuardrailResponse>(JsonOpts, ct)
@@ -271,13 +271,22 @@ public sealed class IntelAIClient
     /// chunk_size et chunk_overlap sont lus par le service depuis Admin.
     /// </summary>
     public async Task<List<TextChunk>> SplitTextAsync(
-        string text,
-        string filename,
-        int? chunkSize = null,
-        int? chunkOverlap = null,
-        CancellationToken ct = default)
+     string text,
+     string filename,
+     int? chunkSize = null,
+     int? chunkOverlap = null,
+     CancellationToken ct = default)
     {
-        var req = new PyTextSplitRequest(text, filename, chunkSize, chunkOverlap);
+        // ✅ Extraire l'extension du filename
+        var fileType = Path.GetExtension(filename).TrimStart('.').ToLower();
+
+        var req = new PyTextSplitRequest(
+            Text: text,
+            Filename: filename,
+            ChunkSize: chunkSize,
+            ChunkOverlap: chunkOverlap,
+            FileType: fileType);   // ← ajout
+
         var res = await _textSplitter.PostAsJsonAsync("/v1/split", req, JsonOpts, ct);
         await EnsureSuccessAsync(res, "TextSplit", ct);
 
@@ -285,15 +294,16 @@ public sealed class IntelAIClient
                    ?? throw new InvalidOperationException("Split response null.");
 
         _logger.LogInformation(
-            "TextSplit OK — {F} → {N} chunks", filename, body.TotalChunks);
+            "TextSplit OK — {F} [{Type}] → {N} chunks", filename, fileType, body.TotalChunks);
 
         return (body.Chunks ?? []).Select((c, i) => new TextChunk(
             Content: c.PageContent,
             Source: filename,
             ChunkIndex: c.Metadata?.TryGetValue("chunk_index", out var ci) == true
-    && ci is JsonElement je && je.TryGetInt32(out var idx) ? idx : i
+                && ci is JsonElement je && je.TryGetInt32(out var idx) ? idx : i
         )).ToList();
     }
+
 
     // ── 7. LATE CHUNKING ──────────────────────────────────────────────────────
 
@@ -303,13 +313,13 @@ public sealed class IntelAIClient
     /// Retourne des chunks déjà vectorisés prêts pour Qdrant.
     /// </summary>
     public async Task<List<LateChunkResult>> LateChunkAsync(
-    string text,
-    string filename,
-    int? chunkSize = null,
-    int? chunkOverlap = null,
-    CancellationToken ct = default)
+        string text,
+        string filename,
+        int? chunkSize = null,
+        int? chunkOverlap = null,
+        CancellationToken ct = default)
     {
-        // Split d'abord, puis envoi des chunks au service LateChunking
+        // ✅ SplitTextAsync reçoit le filename donc détecte file_type automatiquement
         var splits = await SplitTextAsync(text, filename, chunkSize, chunkOverlap, ct);
 
         if (splits.Count == 0)
@@ -337,9 +347,9 @@ public sealed class IntelAIClient
     }
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-// Modèles partagés retournés aux services .NET consommateurs
-// ═════════════════════════════════════════════════════════════════════════════
+    // ═════════════════════════════════════════════════════════════════════════════
+    // Modèles partagés retournés aux services .NET consommateurs
+    // ═════════════════════════════════════════════════════════════════════════════
 
     public record GuardrailResult(bool IsSafe, string? Reason, string? TriggeredScanner);
 
@@ -387,7 +397,8 @@ file record PyExtractResponse(string Filename, string Text, int Pages, string Fi
 // ─ TextSplitter ─
 file record PyTextSplitRequest(
     string Text, string Filename = "document",
-    int? ChunkSize = null, int? ChunkOverlap = null);
+    int? ChunkSize = null, int? ChunkOverlap = null,
+    string? FileType = null);
 file record PyChunkDocument(
     string PageContent, Dictionary<string, object?>? Metadata);
 file record PySplitResponse(
@@ -417,6 +428,8 @@ file record PyLLMRequest(
     double? Temperature = null,
     int? MaxNewTokens = null,
     double? TopP = null,
-    double? RepetitionPenalty = null
+    double? RepetitionPenalty = null,
+     string? SystemPromptTemplate = null,  // ← ajouter
+    string? UserPromptTemplate = null
 );
 file record PyLLMResponse(string Answer);

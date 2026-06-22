@@ -36,10 +36,10 @@ public class IngestionController : ControllerBase
 
         // Validation extension
         var ext = Path.GetExtension(uploadedFile.FileName).ToLowerInvariant();
-        if (ext is not (".pdf" or ".docx"))
+        if (ext is not (".pdf" or ".docx" or ".xlsx" or ".pptx" or ".txt" or  ".md" ))
             return BadRequest(new
             {
-                error = $"Format non supporté : {ext}. Formats acceptés : .pdf, .docx"
+                error = $"Format non supporté : {ext}. "
             });
 
         Console.WriteLine($"=== UPLOAD DEBUG ===");
